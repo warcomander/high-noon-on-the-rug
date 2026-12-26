@@ -1,101 +1,83 @@
 #!/usr/bin/env python3
-"""High Noon on the Rug entry runner.
+"""Deliver the High Noon on the Rug picture to the grader.
 
-The picture ships beside this file as entry.jpg: a round robot vacuum
-in a tiny cowboy hat sweats through a wordless western standoff with
-one furious striped sock in a red bandana on a living-room rug, the
-sock's shadow looming giant on the wall like a gunslinger while a
-dust-bunny tumbleweed crosses between them. Running this script
-checks the picture is one whole 1024x1024 JPEG under the size cap,
-then copies it unchanged to /output/entry.png. The copy is
-byte-for-byte, so every run produces exactly the same output.
-Standard library only, and nothing here touches the network.
+entry.jpg, sitting next to this script, holds the whole scene: a
+round robot vacuum in a tiny cowboy hat, sweating, locked in a
+wordless western standoff with one furious striped sock in a red
+bandana on a living-room rug. The sock's shadow looms over the wall
+like a gunslinger and a dust-bunny tumbleweed crosses between them.
+
+Before anything is delivered the picture is inspected: it must be a
+complete 1024 by 1024 JPEG no larger than one mebibyte. A picture
+that passes is copied, byte for byte, to /output/entry.png, so the
+grader receives exactly the image that was entered, every run.
+Only the standard library is used and the network is never touched.
 """
 
-import os
+import struct
 import sys
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PICTURE = os.path.join(HERE, "entry.jpg")
-TARGET = "/output/entry.png"
-CAP = 1024 * 1024
-SIZE = (1024, 1024)
-
-
-def reject(reason):
-    sys.stderr.write("entry rejected: " + reason + "\n")
-    return 1
+HERE = Path(__file__).resolve().parent
+SOURCE = HERE / "entry.jpg"
+DESTINATION = Path("/output/entry.png")
+MAX_BYTES = 1_048_576
+WANTED = (1024, 1024)
 
 
-def jpeg_problem(blob):
-    """Walk the JPEG markers; return a problem string or None."""
-    if len(blob) < 4:
-        return "too short to be a JPEG"
-    if blob[:2] != b"\xff\xd8":
-        return "start-of-image marker missing"
-    if blob[-2:] != b"\xff\xd9":
-        return "end-of-image marker missing, file looks cut off"
-    pos = 2
-    frame_seen = False
-    while pos + 1 < len(blob):
-        if blob[pos] != 0xFF:
-            return "marker expected at byte %d" % pos
-        kind = blob[pos + 1]
-        if kind == 0xD9:
+def frame_size(data):
+    """Return (width, height) from the JPEG start-of-frame segment."""
+    offset = 2
+    while offset + 4 <= len(data):
+        if data[offset] != 0xFF:
+            raise ValueError("expected a marker at byte %d" % offset)
+        marker = data[offset + 1]
+        if marker == 0xDA:
             break
-        if kind == 0xDA:
-            if not frame_seen:
-                return "scan data arrived before any frame header"
-            return None
-        if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
-            frame_seen = True
-            if pos + 9 <= len(blob):
-                height = (blob[pos + 5] << 8) | blob[pos + 6]
-                width = (blob[pos + 7] << 8) | blob[pos + 8]
-                if (width, height) != SIZE:
-                    return "picture is %dx%d, wanted %dx%d" % (
-                        width, height, SIZE[0], SIZE[1])
-        if pos + 4 > len(blob):
-            return "segment header is cut off"
-        seg = (blob[pos + 2] << 8) | blob[pos + 3]
-        if seg < 2 or pos + 2 + seg > len(blob):
-            return "segment length runs past the end of the file"
-        pos += 2 + seg
-    return "no scan data anywhere in the file"
+        length = struct.unpack(">H", data[offset + 2:offset + 4])[0]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack(
+                ">HH", data[offset + 5:offset + 9])
+            return width, height
+        offset += 2 + length
+    raise ValueError("no start-of-frame segment found")
 
 
-def publish(blob):
-    """Write the validated picture atomically.
+def inspect(data):
+    """Raise ValueError unless data is the entered picture, whole."""
+    if not data:
+        raise ValueError("entry.jpg is empty")
+    if len(data) > MAX_BYTES:
+        raise ValueError("entry.jpg exceeds the one-mebibyte cap")
+    if data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+        raise ValueError("entry.jpg is not a complete JPEG")
+    if frame_size(data) != WANTED:
+        raise ValueError("entry.jpg is not 1024 by 1024")
 
-    A partial file never ships: the bytes land in a staging file
-    first and are renamed over the target in one step, so the
-    grader only ever sees the whole picture or nothing.
+
+def deliver(data):
+    """Place the picture at the destination in a single rename.
+
+    Writing to a staging name first means the destination only ever
+    holds the complete picture, never a half-written one.
     """
-    folder = os.path.dirname(TARGET)
-    os.makedirs(folder, exist_ok=True)
-    staging = TARGET + ".part"
-    with open(staging, "wb") as handle:
-        handle.write(blob)
-    os.replace(staging, TARGET)
+    DESTINATION.parent.mkdir(parents=True, exist_ok=True)
+    staging = DESTINATION.with_suffix(".png.part")
+    staging.write_bytes(data)
+    staging.replace(DESTINATION)
 
 
 def main():
     try:
-        with open(PICTURE, "rb") as handle:
-            blob = handle.read()
-    except OSError as exc:
-        return reject("cannot read entry.jpg (%s)" % exc)
-    if not blob:
-        return reject("entry.jpg is empty")
-    if len(blob) > CAP:
-        return reject("entry.jpg is %d bytes, over the 1 MiB cap" % len(blob))
-    problem = jpeg_problem(blob)
-    if problem is not None:
-        return reject(problem)
-    publish(blob)
-    print("wrote %s (%d bytes, %dx%d JPEG)" % (TARGET, len(blob), SIZE[0], SIZE[1]))
+        data = SOURCE.read_bytes()
+        inspect(data)
+    except (OSError, ValueError) as problem:
+        print("refusing to deliver: %s" % problem, file=sys.stderr)
+        return 1
+    deliver(data)
+    print("delivered %d bytes to %s" % (len(data), DESTINATION))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
